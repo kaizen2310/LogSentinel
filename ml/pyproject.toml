@@ -1,0 +1,31 @@
+[project]
+name = "logsentinel-ml"
+version = "0.1.0"
+description = "LogSentinel v2 offline ML models, training scripts, and inference utilities"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "drain3>=0.9.11",
+    "numpy>=2.2.6",
+    "pandas>=2.3.3",
+    "pydantic>=2.14.4",
+    "scikit-learn>=1.7.2",
+    "sentence-transformers>=6.3.0",
+    "torch>=2.14.1",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
