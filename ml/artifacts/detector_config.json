@@ -1,0 +1,28 @@
+{
+  "input_dim": 386,
+  "seq_len": 20,
+  "point_hidden_dim": 128,
+  "point_latent_dim": 32,
+  "lstm_hidden_dim": 64,
+  "lstm_num_layers": 1,
+  "num_heads": 4,
+  "seq_latent_dim": 64,
+  "dropout": 0.1,
+  "point_weight": 0.35,
+  "seq_weight": 0.35,
+  "fused_weight": 0.3,
+  "threshold": 0.0002961005666293204,
+  "service_thresholds": {
+    "nova.api.openstack.compute.server_external_events": 0.000044386608351487666,
+    "nova.api.openstack.wsgi": 0.00002227491859230213,
+    "nova.compute.claims": 0.00029550748877227306,
+    "nova.compute.manager": 0.0004949875874444842,
+    "nova.compute.resource_tracker": 0.000049953730922425166,
+    "nova.metadata.wsgi.server": 0.0006766811711713672,
+    "nova.osapi_compute.wsgi.server": 0.0001769679511198774,
+    "nova.scheduler.host_manager": 0.00019142049131914973,
+    "nova.virt.libvirt.driver": 0.00034630854497663677,
+    "nova.virt.libvirt.imagecache": 0.00005119654815644026,
+    "oslo_service.periodic_task": 0.0054020038805902
+  }
+}

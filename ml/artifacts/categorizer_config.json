@@ -1,0 +1,15 @@
+{
+  "input_dim": 384,
+  "hidden_dim": 128,
+  "dropout": 0.15,
+  "temperature": 1.0,
+  "novelty_threshold": 0.55,
+  "categories": [
+    "security_auth",
+    "resource_exhaustion",
+    "network_connectivity",
+    "storage_io",
+    "service_crash",
+    "novel_unknown"
+  ]
+}
