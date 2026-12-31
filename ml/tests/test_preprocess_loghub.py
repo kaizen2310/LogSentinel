@@ -132,10 +132,11 @@ def test_preprocess_bgl_and_cli_idempotency(tmp_path: Path, capsys) -> None:
 
 
 def test_colab_notebook_valid_and_uses_local_processed_dir() -> None:
-    nb_path = COLAB_DIR / "train_and_benchmark.ipynb"
+    nb_path = COLAB_DIR / "train_and_benchmark_colab_free.ipynb"
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     assert "cells" in nb and isinstance(nb["cells"], list)
     all_source = "\n".join("".join(cell.get("source", [])) for cell in nb["cells"])
     assert "/content/processed_data" in all_source
     assert "preprocess_loghub.py" in all_source
+    assert "WindowDataset" in all_source
     assert "/content/drive/MyDrive/logsentinel_data" not in all_source
