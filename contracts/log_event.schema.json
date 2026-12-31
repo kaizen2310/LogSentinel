@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LogEvent",
+  "type": "object",
+  "required": ["timestamp", "node_id", "service", "level", "message"],
+  "properties": {
+    "timestamp": { "type": "string", "format": "date-time" },
+    "node_id": { "type": "string", "minLength": 1 },
+    "service": { "type": "string", "minLength": 1 },
+    "trace_id": { "type": ["string", "null"] },
+    "level": { "type": "string", "enum": ["DEBUG", "INFO", "WARN", "ERROR", "CRITICAL", "UNKNOWN"] },
+    "message": { "type": "string", "minLength": 1 },
+    "source_dataset": { "type": ["string", "null"] }
+  },
+  "additionalProperties": false
+}
