@@ -1,7 +1,55 @@
 # Dependencies
 node_modules/
+.pnp
+.pnp.*
+.yarn/*
+!.yarn/patches
+!.yarn/plugins
+!.yarn/releases
+!.yarn/versions
 
 # Environment variables
 .env
 .env.*
 !.env.example
+
+# Frontend builds (Next.js, Vite, Create React App)
+.next/
+out/
+dist/
+build/
+
+# Backend & runtime logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+lerna-debug.log*
+
+# Coverage & testing
+coverage/
+.nyc_output
+
+# TypeScript & build caches
+*.tsbuildinfo
+next-env.d.ts
+.cache/
+.eslintcache
+.parcel-cache/
+.turbo/
+.swc/
+
+# Deployment & local tools
+.vercel
+.netlify
+.DS_Store
+Thumbs.db
+*.pem
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
