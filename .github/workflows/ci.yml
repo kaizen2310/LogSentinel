@@ -1,0 +1,165 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene:
+    name: Repository Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check for forbidden package-lock.json files
+        run: |
+          FOUND=$(find . -name "package-lock.json" -not -path "*/node_modules/*" -not -path "./.git/*")
+          if [ -n "$FOUND" ]; then
+            echo "::error::Forbidden package-lock.json found (use pnpm only):"
+            echo "$FOUND"
+            exit 1
+          fi
+          echo "OK: no package-lock.json files found."
+
+      - name: Check for tracked .env files
+        run: |
+          BAD_ENV=$(git ls-files | grep -E '(^|/)\.env$' || true)
+          if [ -n "$BAD_ENV" ]; then
+            echo "::error::Tracked .env file detected (only .env.example is allowed):"
+            echo "$BAD_ENV"
+            exit 1
+          fi
+          echo "OK: no tracked .env files found."
+
+      - name: Check for unresolved Git conflict markers
+        run: |
+          # Exclude this workflow file's own pattern literal.
+          MARKER="<<<<<<<"
+          if git grep -nI "$MARKER" -- . ':!.github/workflows/ci.yml'; then
+            echo "::error::Unresolved Git conflict markers found."
+            exit 1
+          fi
+          echo "OK: no unresolved Git conflict markers found."
+
+  ml:
+    name: ML Service (uv + pytest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ml
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: ml/uv.lock
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Run pytest
+        run: uv run pytest
+
+  ingestion:
+    name: Ingestion (uv + pytest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ingestion
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: ingestion/uv.lock
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync
+
+      - name: Run pytest
+        run: uv run pytest
+
+  backend:
+    name: Backend (pnpm + test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: backend/package.json
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: backend/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: |
+          if [ -f pnpm-lock.yaml ]; then
+            pnpm install --frozen-lockfile
+          else
+            pnpm install
+          fi
+
+      - name: Run tests
+        run: pnpm test
+
+  frontend:
+    name: Frontend (pnpm + build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "11.24.0"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install
+
+      - name: Build Next.js app
+        env:
+          NEXT_PUBLIC_API_URL: http://localhost:5000
+          NEXT_PUBLIC_ML_API_URL: http://localhost:8000
+        run: pnpm build
