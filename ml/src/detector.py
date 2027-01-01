@@ -1,9 +1,15 @@
-"""Stage 1 anomaly detector: HybridAttentionLSTMAutoencoder.
+"""Stage 1 anomaly detector: HybridAttentionLSTMAutoencoder (v2 — authentic upgrades).
 
-Combines a single-log MLP autoencoder (point anomalies) with a bidirectional
-LSTM + MultiheadAttention sequence autoencoder (contextual/sequence anomalies)
-and a fusion head. Persists strictly via ``state_dict`` and JSON config using
-``torch.load(..., weights_only=True)``.
+Drop-in, backward-compatible replacement for ``ml/src/detector.py``.
+Key improvements that fix real failure modes without changing the artifact contract:
+1. **Valid-step padding masks** in ``MultiheadAttention``, ``attn_pool``, and ``seq_error``
+   so left-padded zeros on short HDFS blocks never dilute anomaly scores or steal attention.
+2. **Feature-group balanced MSE** (optional, default ``True``): weights the 384-dim unit-norm
+   MiniLM embedding, ``log1p(delta_t)``, and ``level`` separately so large ``delta_t`` spikes
+   cannot drown out semantic log anomalies.
+3. **Training-time denoising noise** (``denoise_std > 0``): injects small Gaussian noise on
+   input ``x`` during ``model.train()`` only, forcing the autoencoder to learn the normal
+   manifold instead of memorizing an identity copy on small Drain3 template vocabularies.
 """
 
 from __future__ import annotations
@@ -33,6 +39,23 @@ class DetectorConfig(BaseModel):
     point_weight: float = Field(default=0.35, ge=0.0)
     seq_weight: float = Field(default=0.35, ge=0.0)
     fused_weight: float = Field(default=0.30, ge=0.0)
+    # --- v2 backward-compatible defaults ---
+    mask_padding: bool = Field(
+        default=True,
+        description="Ignore all-zero left-padded timesteps in attention and seq_error.",
+    )
+    use_balanced_loss: bool = Field(
+        default=True,
+        description="Balance embedding vs scalar (delta_t, level) MSE instead of flat 386-dim MSE.",
+    )
+    emb_mse_weight: float = Field(default=0.80, ge=0.0)
+    dt_mse_weight: float = Field(default=0.10, ge=0.0)
+    level_mse_weight: float = Field(default=0.10, ge=0.0)
+    denoise_std: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="Gaussian noise std injected on valid inputs during training only.",
+    )
     threshold: float = Field(default=0.5, ge=0.0)
     service_thresholds: dict[str, float] = Field(default_factory=dict)
 
@@ -45,6 +68,8 @@ class DetectorConfig(BaseModel):
             )
         if self.point_weight + self.seq_weight + self.fused_weight <= 0.0:
             raise ValueError("At least one score weight must be positive")
+        if self.use_balanced_loss and (self.emb_mse_weight + self.dt_mse_weight + self.level_mse_weight) <= 0.0:
+            raise ValueError("At least one balanced feature-group weight must be positive")
         return self
 
     def threshold_for_service(self, service: str | None = None) -> float:
@@ -123,22 +148,61 @@ class HybridAttentionLSTMAutoencoder(nn.Module):
             nn.Linear(c.point_hidden_dim, c.input_dim),
         )
 
-    def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
+    def _compute_feature_mse_2d(self, recon: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        """Per-sample MSE for ``(B, D)`` tensors, optionally balancing embedding vs scalars."""
+        sq = (recon - target) ** 2
+        c = self.config
+        if not c.use_balanced_loss or c.input_dim <= 2:
+            return sq.mean(dim=-1)
+        emb_mse = sq[:, :-2].mean(dim=-1)
+        dt_mse = sq[:, -2]
+        lvl_mse = sq[:, -1]
+        w_sum = c.emb_mse_weight + c.dt_mse_weight + c.level_mse_weight
+        return (
+            c.emb_mse_weight * emb_mse
+            + c.dt_mse_weight * dt_mse
+            + c.level_mse_weight * lvl_mse
+        ) / w_sum
+
+    def _compute_feature_mse_3d(
+        self,
+        recon: torch.Tensor,
+        target: torch.Tensor,
+        valid_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Per-sample masked MSE for ``(B, T, D)`` tensors."""
+        sq = (recon - target) ** 2
+        c = self.config
+        if not c.use_balanced_loss or c.input_dim <= 2:
+            step_mse = sq.mean(dim=-1)  # (B, T)
+        else:
+            emb_mse = sq[:, :, :-2].mean(dim=-1)
+            dt_mse = sq[:, :, -2]
+            lvl_mse = sq[:, :, -1]
+            w_sum = c.emb_mse_weight + c.dt_mse_weight + c.level_mse_weight
+            step_mse = (
+                c.emb_mse_weight * emb_mse
+                + c.dt_mse_weight * dt_mse
+                + c.level_mse_weight * lvl_mse
+            ) / w_sum
+
+        if valid_mask is None:
+            return step_mse.mean(dim=1)
+        mask_f = valid_mask.to(dtype=step_mse.dtype)
+        denom = mask_f.sum(dim=1).clamp(min=1.0)
+        return (step_mse * mask_f).sum(dim=1) / denom
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        _noisy_input: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
         """Run both branches and return reconstructions, errors, and attention weights.
 
-        Args:
-            x: Tensor of shape ``(batch_size, seq_len, input_dim)``.
-
-        Returns:
-            Dictionary containing:
-                - ``recon_point``: ``(B, input_dim)``
-                - ``recon_seq``: ``(B, seq_len, input_dim)``
-                - ``recon_fused``: ``(B, input_dim)``
-                - ``point_error``: ``(B,)`` non-negative MSE for the latest event
-                - ``seq_error``: ``(B,)`` non-negative MSE across the full sequence
-                - ``fused_error``: ``(B,)`` non-negative MSE from fused latent
-                - ``anomaly_score``: ``(B,)`` weighted combination of the three errors
-                - ``attn_weights``: ``(B, seq_len)`` softmax weights summing to 1
+        When ``_noisy_input`` is supplied (from ``compute_loss`` during denoising training),
+        the encoder receives ``_noisy_input`` while reconstruction errors are measured against
+        the clean target ``x``.
         """
         if x.ndim != 3:
             raise ValueError(f"Expected 3D tensor (batch, seq_len, input_dim), got {tuple(x.shape)}")
@@ -147,18 +211,42 @@ class HybridAttentionLSTMAutoencoder(nn.Module):
                 f"Expected input_dim={self.config.input_dim}, got {x.size(-1)}"
             )
 
+        c = self.config
+        x_in = x if _noisy_input is None else _noisy_input
+
+        # Identify real (non-padded) timesteps from clean input x.
+        valid_mask: torch.Tensor | None = None
+        if c.mask_padding:
+            vm = x.abs().sum(dim=-1) > 1e-8  # (B, T)
+            # Safety guard: if an entire row is all zeros, treat the last step as valid to avoid NaNs.
+            all_empty = ~vm.any(dim=1)
+            if all_empty.any():
+                vm = vm.clone()
+                vm[all_empty, -1] = True
+            valid_mask = vm
+
         target_event = x[:, -1, :]
+        input_event = x_in[:, -1, :]
 
         # Point branch.
-        z_point = self.point_encoder(target_event)
+        z_point = self.point_encoder(input_event)
         recon_point = self.point_decoder(z_point)
 
         # Sequence branch.
-        lstm_out, _ = self.seq_encoder_lstm(x)
-        attn_out, _ = self.seq_attention(lstm_out, lstm_out, lstm_out, need_weights=False)
+        lstm_out, _ = self.seq_encoder_lstm(x_in)
+        kpm = (~valid_mask) if valid_mask is not None else None
+        attn_out, _ = self.seq_attention(
+            lstm_out,
+            lstm_out,
+            lstm_out,
+            key_padding_mask=kpm,
+            need_weights=False,
+        )
         h_seq = self.seq_attn_norm(lstm_out + attn_out)
 
         attn_logits = self.attn_pool(h_seq).squeeze(-1)
+        if valid_mask is not None:
+            attn_logits = attn_logits.masked_fill(~valid_mask, -1e9)
         attn_weights = torch.softmax(attn_logits, dim=-1)
         context = torch.bmm(attn_weights.unsqueeze(1), h_seq).squeeze(1)
 
@@ -172,12 +260,11 @@ class HybridAttentionLSTMAutoencoder(nn.Module):
         z_fused = torch.cat([z_point, z_seq], dim=-1)
         recon_fused = self.fusion_head(z_fused)
 
-        # Separate non-negative reconstruction errors.
-        point_error = F.mse_loss(recon_point, target_event, reduction="none").mean(dim=-1)
-        seq_error = F.mse_loss(recon_seq, x, reduction="none").mean(dim=(1, 2))
-        fused_error = F.mse_loss(recon_fused, target_event, reduction="none").mean(dim=-1)
+        # Feature-group balanced & padding-masked reconstruction errors.
+        point_error = self._compute_feature_mse_2d(recon_point, target_event)
+        seq_error = self._compute_feature_mse_3d(recon_seq, x, valid_mask)
+        fused_error = self._compute_feature_mse_2d(recon_fused, target_event)
 
-        c = self.config
         weight_sum = c.point_weight + c.seq_weight + c.fused_weight
         anomaly_score = (
             c.point_weight * point_error
@@ -198,7 +285,14 @@ class HybridAttentionLSTMAutoencoder(nn.Module):
 
     def compute_loss(self, x: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Compute scalar reconstruction training loss alongside forward outputs."""
-        outputs = self.forward(x)
+        noisy_x: torch.Tensor | None = None
+        if self.training and self.config.denoise_std > 0.0:
+            noise = torch.randn_like(x) * self.config.denoise_std
+            if self.config.mask_padding:
+                valid = (x.abs().sum(dim=-1, keepdim=True) > 1e-8).to(dtype=x.dtype)
+                noise = noise * valid
+            noisy_x = x + noise
+        outputs = self.forward(x, _noisy_input=noisy_x)
         loss = (
             outputs["point_error"].mean()
             + outputs["seq_error"].mean()

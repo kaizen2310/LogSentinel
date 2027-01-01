@@ -1,7 +1,10 @@
-"""Template encoder with lazy CPU MiniLM loading and bounded LRU caching.
+"""Template encoder with lazy CPU MiniLM loading, bounded delta_t scaling, and LRU caching.
 
-Combines a cached sentence embedding with normalized log level and
-``log1p(delta_t_sec)`` to form the detector input vector (default 386 dims).
+Drop-in upgrade for ``ml/src/encoder.py``.
+Change vs v1:
+- Adds ``normalize_delta_t(delta_t_sec, max_delta_t_sec=3600.0)`` scaling ``log1p(dt)``
+  into ``[0.0, 1.0]`` so timing spikes match the scale of ``level`` (``[0.0, 1.0]``)
+  and unit-norm MiniLM embeddings instead of exploding to ``10.0+``.
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ LEVEL_TO_ID: dict[str, float] = {
 }
 DEFAULT_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 DEFAULT_EMBEDDING_DIM = 384
+DEFAULT_MAX_DELTA_T_SEC = 3600.0
 
 
 def normalize_level(level: str | None) -> float:
@@ -29,6 +33,13 @@ def normalize_level(level: str | None) -> float:
     if not level:
         return LEVEL_TO_ID["UNKNOWN"]
     return LEVEL_TO_ID.get(level.upper(), LEVEL_TO_ID["UNKNOWN"])
+
+
+def normalize_delta_t(delta_t_sec: float, max_delta_t_sec: float = DEFAULT_MAX_DELTA_T_SEC) -> float:
+    """Map ``delta_t_sec >= 0`` smoothly into ``[0.0, 1.0]`` via capped ``log1p`` scaling."""
+    dt = max(0.0, float(delta_t_sec))
+    denom = float(np.log1p(max(1.0, float(max_delta_t_sec))))
+    return float(min(1.0, np.log1p(dt) / denom))
 
 
 def _hash_fallback_embedding(text: str, dim: int = DEFAULT_EMBEDDING_DIM) -> np.ndarray:
@@ -53,6 +64,8 @@ class TemplateEncoder:
         cache_size: int = 4096,
         use_fallback: bool = False,
         embed_fn: Callable[[str], np.ndarray] | None = None,
+        max_delta_t_sec: float = DEFAULT_MAX_DELTA_T_SEC,
+        scale_delta_t: bool = True,
     ) -> None:
         if cache_size < 1:
             raise ValueError(f"cache_size must be >= 1, got {cache_size}")
@@ -64,6 +77,8 @@ class TemplateEncoder:
         self.cache_size = cache_size
         self.use_fallback = use_fallback
         self._embed_fn = embed_fn
+        self.max_delta_t_sec = max_delta_t_sec
+        self.scale_delta_t = scale_delta_t
         self._model = None
         self._cache: OrderedDict[str, np.ndarray] = OrderedDict()
         self.cache_hits = 0
@@ -71,7 +86,7 @@ class TemplateEncoder:
 
     @property
     def feature_dim(self) -> int:
-        """Total step feature dimension: embedding + log1p(delta_t_sec) + level."""
+        """Total step feature dimension: embedding + scaled log1p(delta_t_sec) + level."""
         return self.embedding_dim + 2
 
     def _ensure_model(self):
@@ -124,8 +139,11 @@ class TemplateEncoder:
         level: str | None,
         delta_t_sec: float,
     ) -> np.ndarray:
-        """Append ``log1p(delta_t_sec)`` and normalized level ID to an embedding."""
-        dt_feature = float(np.log1p(max(0.0, float(delta_t_sec))))
+        """Append scaled ``log1p(delta_t_sec)`` and normalized level ID to an embedding."""
+        if self.scale_delta_t:
+            dt_feature = normalize_delta_t(delta_t_sec, self.max_delta_t_sec)
+        else:
+            dt_feature = float(np.log1p(max(0.0, float(delta_t_sec))))
         level_feature = normalize_level(level)
         scalars = np.array([dt_feature, level_feature], dtype=np.float32)
         return np.concatenate([embedding.astype(np.float32, copy=False), scalars], axis=0)
