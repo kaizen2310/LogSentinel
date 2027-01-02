@@ -52,7 +52,7 @@ const createAlertsSchema = z.array(alertInputSchema).min(1).max(MAX_BATCH_SIZE);
 
 const feedbackSchema = z
   .object({
-    analyst_verdict: z.enum(ANALYST_VERDICTS),
+    analyst_verdict: z.enum(ANALYST_VERDICTS).nullable(),
     corrected_category: z.enum(CANONICAL_CATEGORIES).nullable().optional(),
   })
   .strict();

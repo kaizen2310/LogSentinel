@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Check,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
   Tag,
   XCircle,
@@ -27,8 +28,10 @@ function sortReviewQueue(items) {
     const bNovel = b.category === "novel_unknown" ? 0 : 1;
     if (aNovel !== bNovel) return aNovel - bNovel;
 
-    const aConf = typeof a.category_confidence === "number" ? a.category_confidence : 1;
-    const bConf = typeof b.category_confidence === "number" ? b.category_confidence : 1;
+    const aConf =
+      typeof a.category_confidence === "number" ? a.category_confidence : 1;
+    const bConf =
+      typeof b.category_confidence === "number" ? b.category_confidence : 1;
     if (aConf !== bConf) return aConf - bConf;
 
     return new Date(b.timestamp) - new Date(a.timestamp);
@@ -41,7 +44,7 @@ export default function FeedbackQueuePage() {
   const [error, setError] = useState(null);
   const [savingId, setSavingId] = useState(null);
   const [toast, setToast] = useState(null);
-  const [showReviewed, setShowReviewed] = useState(true);
+  const [activeTab, setActiveTab] = useState("pending");
   const [selectedCategories, setSelectedCategories] = useState({});
 
   const loadQueue = useCallback(async () => {
@@ -61,15 +64,19 @@ export default function FeedbackQueuePage() {
     loadQueue();
   }, [loadQueue]);
 
-  const queue = useMemo(() => {
-    const sorted = sortReviewQueue(alerts);
-    return showReviewed ? sorted : sorted.filter((a) => a.analyst_verdict == null);
-  }, [alerts, showReviewed]);
-
-  const unreviewedCount = useMemo(
-    () => alerts.filter((a) => a.analyst_verdict == null).length,
-    [alerts]
+  const reviewedAlerts = useMemo(
+    () => sortReviewQueue(alerts).filter((a) => a.analyst_verdict != null),
+    [alerts],
   );
+
+  const pendingAlerts = useMemo(
+    () => sortReviewQueue(alerts).filter((a) => a.analyst_verdict == null),
+    [alerts],
+  );
+
+  const queue = activeTab === "reviewed" ? reviewedAlerts : pendingAlerts;
+  const unreviewedCount = pendingAlerts.length;
+  const reviewedCount = reviewedAlerts.length;
 
   const handleFeedback = async (alert, payload, label) => {
     const id = getAlertId(alert);
@@ -91,8 +98,8 @@ export default function FeedbackQueuePage() {
                     ? payload.corrected_category
                     : item.corrected_category,
               }
-            : item
-        )
+            : item,
+        ),
       );
       setToast(`${label} saved for ${alert.node_id} / ${alert.service}`);
       setTimeout(() => setToast(null), 3000);
@@ -111,27 +118,45 @@ export default function FeedbackQueuePage() {
             Review Queue
           </h1>
           <p className="mt-1 text-sm text-slate-400">
-            Prioritizes <code className="font-mono text-teal-300">novel_unknown</code> and
+            Prioritizes{" "}
+            <code className="font-mono text-teal-300">novel_unknown</code> and
             lowest-confidence alerts first for analyst feedback.
           </p>
         </div>
 
         <div className="flex items-center gap-2">
-          <label className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-300 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={showReviewed}
-              onChange={(e) => setShowReviewed(e.target.checked)}
-              className="rounded border-slate-600 bg-slate-950 text-cyan-500"
-            />
-            Show reviewed
-          </label>
+          <div className="inline-flex rounded-lg border border-slate-700 bg-slate-900 p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setActiveTab("pending")}
+              className={`rounded-md px-3 py-1 font-medium transition-colors ${
+                activeTab === "pending"
+                  ? "bg-cyan-500/20 text-cyan-300"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              Pending ({unreviewedCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab("reviewed")}
+              className={`rounded-md px-3 py-1 font-medium transition-colors ${
+                activeTab === "reviewed"
+                  ? "bg-emerald-500/20 text-emerald-300"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              Reviewed ({reviewedCount})
+            </button>
+          </div>
           <button
             type="button"
             onClick={loadQueue}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 transition-colors"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`}
+            />
             Refresh
           </button>
         </div>
@@ -140,8 +165,9 @@ export default function FeedbackQueuePage() {
       <div className="flex items-center justify-between rounded-xl border border-slate-800/90 bg-[#0d1524] px-5 py-3 text-xs text-slate-400">
         <span className="inline-flex items-center gap-2">
           <ShieldAlert className="h-4 w-4 text-teal-400" />
-          <strong className="text-slate-100">{unreviewedCount}</strong> pending triage ·{" "}
-          <strong className="text-slate-200">{queue.length}</strong> shown
+          <strong className="text-slate-100">{unreviewedCount}</strong> pending
+          triage · <strong className="text-slate-200">{queue.length}</strong>{" "}
+          shown
         </span>
         {toast && <span className="text-emerald-300 font-medium">{toast}</span>}
       </div>
@@ -157,7 +183,9 @@ export default function FeedbackQueuePage() {
           const id = getAlertId(alert);
           const isSaving = savingId === id;
           const dropdownValue =
-            selectedCategories[id] ?? alert.corrected_category ?? alert.category;
+            selectedCategories[id] ??
+            alert.corrected_category ??
+            alert.category;
 
           return (
             <div
@@ -226,7 +254,7 @@ export default function FeedbackQueuePage() {
                       handleFeedback(
                         alert,
                         { analyst_verdict: "confirmed" },
-                        "Confirmed"
+                        "Confirmed",
                       )
                     }
                     className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50 transition-colors"
@@ -242,7 +270,7 @@ export default function FeedbackQueuePage() {
                       handleFeedback(
                         alert,
                         { analyst_verdict: "false_positive" },
-                        "False Positive"
+                        "False Positive",
                       )
                     }
                     className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/25 disabled:opacity-50 transition-colors"
@@ -250,6 +278,28 @@ export default function FeedbackQueuePage() {
                     <XCircle className="h-3.5 w-3.5" />
                     False Positive
                   </button>
+                  {alert.analyst_verdict != null && (
+                    <button
+                      type="button"
+                      disabled={isSaving}
+                      onClick={() => {
+                        setSelectedCategories((prev) => {
+                          const next = { ...prev };
+                          delete next[id];
+                          return next;
+                        });
+                        handleFeedback(
+                          alert,
+                          { analyst_verdict: null, corrected_category: null },
+                          "Review reverted",
+                        );
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-600 bg-slate-800/70 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-700 disabled:opacity-50 transition-colors"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      Revert Review
+                    </button>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -286,7 +336,7 @@ export default function FeedbackQueuePage() {
                           analyst_verdict: alert.analyst_verdict || "confirmed",
                           corrected_category: dropdownValue,
                         },
-                        `Category fixed to ${dropdownValue}`
+                        `Category fixed to ${dropdownValue}`,
                       )
                     }
                     className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/35 bg-cyan-500/15 px-3 py-1.5 text-xs font-medium text-cyan-300 hover:bg-cyan-500/25 disabled:opacity-50 transition-colors"
@@ -301,7 +351,9 @@ export default function FeedbackQueuePage() {
 
         {!loading && queue.length === 0 && (
           <div className="rounded-xl border border-slate-800 bg-[#0d1524] p-10 text-center text-sm text-slate-400">
-            All alerts in the review queue have been triaged.
+            {activeTab === "reviewed"
+              ? "No reviewed alerts yet."
+              : "All alerts in the review queue have been triaged."}
           </div>
         )}
       </div>
