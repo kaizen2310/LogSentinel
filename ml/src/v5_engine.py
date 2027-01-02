@@ -262,6 +262,55 @@ class LogSentinelV51Engine:
             self._emb_cache.popitem(last=False)
         return vec
 
+
+    def encode_batch(self, masked_texts: list[str]) -> list[np.ndarray]:
+        """Warm the LRU embedding cache in one vectorized batch for cold templates."""
+        missing_keys: dict[str, str] = {}
+        for masked in masked_texts:
+            key = template_hash(masked)
+            if key not in self._emb_cache and key not in missing_keys:
+                missing_keys[key] = masked
+
+        if missing_keys:
+            keys = list(missing_keys.keys())
+            texts = [missing_keys[k] for k in keys]
+            if self.use_fallback_encoder:
+                vecs = []
+                for k in keys:
+                    seed = int(k[:16], 16)
+                    v = np.random.default_rng(seed).standard_normal(384).astype(np.float32)
+                    v /= (np.linalg.norm(v) + 1e-8)
+                    vecs.append(v)
+            else:
+                if self._embedder is None:
+                    from sentence_transformers import SentenceTransformer
+
+                    self._embedder = SentenceTransformer(self._embed_model_name, device="cpu")
+                mat = self._embedder.encode(
+                    texts,
+                    batch_size=64,
+                    convert_to_numpy=True,
+                    normalize_embeddings=True,
+                    show_progress_bar=False,
+                )
+                vecs = [np.asarray(row, dtype=np.float32) for row in mat]
+
+            for k, v in zip(keys, vecs):
+                self._emb_cache[k] = v
+                self._emb_cache.move_to_end(k)
+            while len(self._emb_cache) > self.cache_size:
+                self._emb_cache.popitem(last=False)
+
+        return [self._encode(m) for m in masked_texts]
+
+    def score_batch(self, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Batch-encode cold templates once, then score events sequentially."""
+        if not events:
+            return []
+        masked_texts = [mask_log(str(ev.get("message") or "")) for ev in events]
+        self.encode_batch(masked_texts)
+        return [self.score_event(ev) for ev in events]
+
     def categorize(self, masked: str, emb: np.ndarray | None = None) -> dict[str, Any]:
         rm = match_stage2_rule(masked)
         if rm is not None:

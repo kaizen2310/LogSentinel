@@ -6,6 +6,8 @@ import hmac
 import json
 import os
 import re
+import time
+from collections import defaultdict, deque
 import tempfile
 import uuid
 from datetime import datetime, timezone
@@ -13,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile, status
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -159,6 +161,27 @@ def create_v5_app(engine: LogSentinelV51Engine | None = None) -> FastAPI:
                 detail="Invalid or missing X-API-Key.",
             )
 
+
+    rl_window_sec = float(os.getenv("ML_RATE_LIMIT_WINDOW_MS", "60000")) / 1000.0
+    rl_max_req = int(os.getenv("ML_RATE_LIMIT_MAX_REQ", "120"))
+    rl_hits: dict[str, deque[float]] = defaultdict(deque)
+
+    def check_rate_limit(request: Request) -> None:
+        if rl_max_req <= 0:
+            return
+        client_ip = request.client.host if request.client else "unknown"
+        now = time.monotonic()
+        cutoff = now - rl_window_sec
+        dq = rl_hits[client_ip]
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+        if len(dq) >= rl_max_req:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Rate limit exceeded. Please slow down.",
+            )
+        dq.append(now)
+
     @app.get("/health")
     def health() -> dict[str, Any]:
         return {
@@ -169,26 +192,23 @@ def create_v5_app(engine: LogSentinelV51Engine | None = None) -> FastAPI:
             "hdfs_vocab_size": len(resolved_engine.hdfs_vocab_tpls),
         }
 
-    @app.post("/predict", dependencies=[Depends(require_api_key)])
+    @app.post("/predict", dependencies=[Depends(require_api_key), Depends(check_rate_limit)])
     def predict_legacy(events: list[EventIn]) -> dict[str, Any]:
-        alerts = []
-        for ev in events:
-            res = resolved_engine.score_event(ev.model_dump())
-            if res["is_anomaly"] and not res["suppressed_by_cooldown"]:
-                alerts.append(resolved_engine.to_legacy_alert(res))
+        results = resolved_engine.score_batch([ev.model_dump() for ev in events])
+        alerts = [resolved_engine.to_legacy_alert(r) for r in results if r["is_anomaly"] and not r["suppressed_by_cooldown"]]
         return {"processed": len(events), "anomalies": len(alerts), "alerts": alerts}
 
-    @app.post("/predict/v5", dependencies=[Depends(require_api_key)])
+    @app.post("/predict/v5", dependencies=[Depends(require_api_key), Depends(check_rate_limit)])
     def predict_rich(events: list[EventIn]) -> dict[str, Any]:
-        results = [resolved_engine.score_event(ev.model_dump()) for ev in events]
+        results = resolved_engine.score_batch([ev.model_dump() for ev in events])
         alerts = [r for r in results if r["is_anomaly"] and not r["suppressed_by_cooldown"]]
         return {"processed": len(events), "anomalies": len(alerts), "alerts": alerts}
 
-    @app.post("/predict/hdfs-block", dependencies=[Depends(require_api_key)])
+    @app.post("/predict/hdfs-block", dependencies=[Depends(require_api_key), Depends(check_rate_limit)])
     def predict_hdfs_block(events: list[EventIn]) -> dict[str, Any]:
         return resolved_engine.score_hdfs_block([ev.model_dump() for ev in events])
 
-    @app.post("/api/audit", dependencies=[Depends(require_api_key)])
+    @app.post("/api/audit", dependencies=[Depends(require_api_key), Depends(check_rate_limit)])
     def audit(file: UploadFile = File(...)) -> dict[str, Any]:
         ext = _validate_upload_filename(file.filename)
         max_bytes = int(max_upload_mb * 1024 * 1024)
@@ -217,11 +237,8 @@ def create_v5_app(engine: LogSentinelV51Engine | None = None) -> FastAPI:
                 if parsed_event is not None:
                     events.append(parsed_event)
 
-            alerts = []
-            for ev in events:
-                res = resolved_engine.score_event(ev)
-                if res["is_anomaly"] and not res["suppressed_by_cooldown"]:
-                    alerts.append(resolved_engine.to_legacy_alert(res))
+            results = resolved_engine.score_batch(events)
+            alerts = [resolved_engine.to_legacy_alert(r) for r in results if r["is_anomaly"] and not r["suppressed_by_cooldown"]]
 
             return {
                 "report_id": uuid.uuid4().hex,

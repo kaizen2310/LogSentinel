@@ -58,6 +58,7 @@ class ConsumerConfig:
     http_timeout_sec: float = 30.0
     dlq_stream_key: str | None = None
     enable_hdfs_blocks: bool = False
+    claim_idle_ms: int = 60000
 
     @property
     def resolved_dlq_key(self) -> str:
@@ -82,6 +83,7 @@ class ConsumerConfig:
         api_key = os.getenv("API_KEY", "")
         dlq_key = os.getenv("REDIS_DLQ_KEY") or None
         hdfs_env = os.getenv("ENABLE_HDFS_BLOCK_ROUTING", "0").lower() in {"1", "true", "yes"}
+        claim_idle_ms = int(os.getenv("CLAIM_IDLE_MS", "60000"))
 
         missing = [
             name
@@ -111,6 +113,7 @@ class ConsumerConfig:
             max_retries=max_retries,
             dlq_stream_key=dlq_key,
             enable_hdfs_blocks=hdfs_env if enable_hdfs_blocks is None else enable_hdfs_blocks,
+            claim_idle_ms=claim_idle_ms,
         )
 
 
@@ -351,6 +354,31 @@ def process_batch(
     return total_processed, alerts_forwarded
 
 
+
+def _reclaim_stuck_messages(redis_client: Any, config: ConsumerConfig) -> list[tuple[str, dict[Any, Any]]]:
+    """Best-effort XAUTOCLAIM recovery for pending messages left by crashed workers."""
+    if config.claim_idle_ms <= 0:
+        return []
+    xautoclaim = getattr(redis_client, "xautoclaim", None)
+    if xautoclaim is None:
+        return []
+    try:
+        res = xautoclaim(
+            config.stream_key,
+            config.group_name,
+            config.consumer_name,
+            min_idle_time=config.claim_idle_ms,
+            start_id="0-0",
+            count=config.batch_size,
+        )
+        # redis-py returns (next_start_id, messages[, deleted_ids])
+        if isinstance(res, (tuple, list)) and len(res) >= 2 and isinstance(res[1], list):
+            return res[1]
+    except Exception:
+        return []
+    return []
+
+
 def run_consumer(
     config: ConsumerConfig,
     *,
@@ -415,9 +443,13 @@ def run_consumer(
                 continue
 
             if not response:
-                if batches > last_reported_batches:
-                    _print_stats(" (idle)")
-                continue
+                reclaimed = _reclaim_stuck_messages(redis_client, config)
+                if reclaimed:
+                    response = [(config.stream_key, reclaimed)]
+                else:
+                    if batches > last_reported_batches:
+                        _print_stats(" (idle)")
+                    continue
 
             for _stream_name, entries in response:
                 if not entries:

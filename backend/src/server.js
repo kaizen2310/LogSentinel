@@ -9,6 +9,7 @@ const { Server } = require('socket.io');
 
 const { loadConfig } = require('./config');
 const { createApiKeyAuth } = require('./middleware/auth');
+const { createRateLimiter } = require('./middleware/rateLimit');
 const { Alert } = require('./models/Alert');
 const {
   createAlertsSchema,
@@ -43,10 +44,12 @@ function createApp(config, options = {}) {
   };
   const io = options.io || new Server(server, { cors: corsOptions });
   const requireApiKey = createApiKeyAuth(config.apiKey);
+  const apiRateLimit = createRateLimiter();
 
   app.use(helmet());
   app.use(cors(corsOptions));
   app.use(express.json({ limit: '1mb' }));
+  app.use('/api', apiRateLimit);
 
   app.get('/health', (_req, res) => {
     const state = connection.readyState;
