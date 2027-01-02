@@ -266,8 +266,8 @@ class HybridAttentionLSTMAutoencoder(nn.Module):
 
         attn_logits = self.attn_pool(h_seq).squeeze(-1)
         if valid_mask is not None:
-            attn_logits = attn_logits.masked_fill(~valid_mask, -1e9)
-        attn_weights = torch.softmax(attn_logits, dim=-1)
+            attn_logits = attn_logits.masked_fill(~valid_mask, torch.finfo(attn_logits.dtype).min)
+        attn_weights = torch.softmax(attn_logits.float(), dim=-1).to(dtype=h_seq.dtype)
         context = torch.bmm(attn_weights.unsqueeze(1), h_seq).squeeze(1)
 
         z_seq = self.seq_bottleneck(context)
