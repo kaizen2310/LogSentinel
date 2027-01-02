@@ -1,11 +1,11 @@
-"""LogSentinel v5.1 inference engine (CPU-first, stateless masking, Path A + Path B + Stage 2)."""
+"""LogSentinel v5.1 inference engine (CPU-first, stateless masking, Path A + Path B + Stage 2 + P0 rule guards)."""
 
 from __future__ import annotations
 
 import json
 import re
 import time
-from collections import OrderedDict, deque
+from collections import OrderedDict, defaultdict, deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -25,7 +25,8 @@ STAGE2_RULES: list[tuple[str, re.Pattern[str]]] = [
     (
         "security_auth",
         re.compile(
-            r"Failed password|Invalid user|authentication failure|PAM|HTTP_401|HTTP_403|"
+            r"Failed password|Invalid user|authentication failure|Failed publickey|"
+            r"Too many authentication failures|PAM|HTTP_401|HTTP_403|"
             r"unauthorized|forbidden|permission denied|auth_token",
             re.I,
         ),
@@ -33,7 +34,7 @@ STAGE2_RULES: list[tuple[str, re.Pattern[str]]] = [
     (
         "resource_exhaustion",
         re.compile(
-            r"OutOfMemory|OOM|heap space|disk full|No space left|too many open files|"
+            r"OutOfMemory|OOM|oom-killer|heap space|disk full|No space left|too many open files|"
             r"quota exceeded|MemoryError|insufficient|overcommit|memory limit|exhausted",
             re.I,
         ),
@@ -63,6 +64,19 @@ STAGE2_RULES: list[tuple[str, re.Pattern[str]]] = [
         ),
     ),
 ]
+
+# P0 Stage 1 deterministic rule guards (run alongside sequence buffering)
+_OOM_RULE_RE = re.compile(
+    r"(OutOfMemoryError|Java heap space|oom-killer|out of memory|Killed process \d+)",
+    re.I,
+)
+_SSH_FAIL_RULE_RE = re.compile(
+    r"(Failed password|Invalid user|authentication failure|Failed publickey|Too many authentication failures)",
+    re.I,
+)
+_SRC_IP_RE = re.compile(r"\b(?:from|rhost=)\s*(\d{1,3}(?:\.\d{1,3}){3})\b", re.I)
+_HTTP_5XX_RE = re.compile(r'(?:status[:=]\s*|HTTP/\d\.\d"\s+|HTTP_)(5\d\d)\b', re.I)
+_HTTP_200_RE = re.compile(r'(?:status[:=]\s*|HTTP/\d\.\d"\s+|HTTP_)200\b', re.I)
 
 _EXC_RE = re.compile(r"Exception|IOException|Error|timeout|failed|corrupt|Redundant", re.I)
 
@@ -141,7 +155,7 @@ def match_stage2_rule(masked: str) -> str | None:
 
 
 class LogSentinelV51Engine:
-    """CPU-first v5.1 inference engine supporting Path A, Path B, Stage 2, and alert cooldown."""
+    """CPU-first v5.1 inference engine supporting Path A, Path B, Stage 2, P0 rules, and cooldown."""
 
     def __init__(
         self,
@@ -150,10 +164,16 @@ class LogSentinelV51Engine:
         embed_model_name: str = "sentence-transformers/all-MiniLM-L6-v2",
         use_fallback_encoder: bool = False,
         seq_len: int = 16,
-        cooldown_sec: float = 60.0,
+        cooldown_sec: float = 300.0,
         hdfs_block_threshold: float = 0.53960,
         tpl_dist_high_floor: float = 0.25,
         gru_err_floor: float = 0.08,
+        ssh_window_sec: float = 60.0,
+        ssh_high_count: int = 5,
+        ssh_critical_count: int = 10,
+        http_5xx_window_sec: float = 60.0,
+        http_5xx_high_count: int = 3,
+        http_5xx_critical_count: int = 10,
         cache_size: int = 4096,
     ) -> None:
         self.artifacts_dir = Path(artifacts_dir)
@@ -162,6 +182,12 @@ class LogSentinelV51Engine:
         self.hdfs_block_threshold = hdfs_block_threshold
         self.tpl_dist_high_floor = tpl_dist_high_floor
         self.gru_err_floor = gru_err_floor
+        self.ssh_window_sec = ssh_window_sec
+        self.ssh_high_count = ssh_high_count
+        self.ssh_critical_count = ssh_critical_count
+        self.http_5xx_window_sec = http_5xx_window_sec
+        self.http_5xx_high_count = http_5xx_high_count
+        self.http_5xx_critical_count = http_5xx_critical_count
         self.use_fallback_encoder = use_fallback_encoder
         self.cache_size = cache_size
 
@@ -191,10 +217,26 @@ class LogSentinelV51Engine:
         self._embedder = None
         self._emb_cache: OrderedDict[str, np.ndarray] = OrderedDict()
 
-        # Stateful session windows & cooldown tracking
+        # Stateful session windows, burst counters & cooldown tracking
         self._sessions: dict[str, deque[tuple[np.ndarray, float]]] = {}
         self._last_ts: dict[str, float] = {}
         self._cooldown: dict[tuple[str, str, str], tuple[float, int]] = {}
+        self._ssh_hits: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+        self._http_5xx_hits: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+
+    def _record_hit(
+        self,
+        buckets: dict[tuple[str, str], deque[float]],
+        key: tuple[str, str],
+        epoch: float,
+        window_sec: float,
+    ) -> int:
+        dq = buckets[key]
+        dq.append(epoch)
+        cutoff = epoch - window_sec
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+        return len(dq)
 
     def _encode(self, masked: str) -> np.ndarray:
         key = template_hash(masked)
@@ -233,6 +275,56 @@ class LogSentinelV51Engine:
             return {"category": "novel_unknown", "source": "low_conf_fallback", "confidence": round(conf, 4)}
         return {"category": cat, "source": "logreg", "confidence": round(conf, 4)}
 
+    def _apply_cooldown(
+        self,
+        cd_key: tuple[str, str, str],
+        epoch: float,
+    ) -> tuple[bool, int]:
+        last_alert = self._cooldown.get(cd_key)
+        if last_alert is not None and (epoch - last_alert[0]) < self.cooldown_sec:
+            occurrence_count = last_alert[1] + 1
+            self._cooldown[cd_key] = (last_alert[0], occurrence_count)
+            return True, occurrence_count
+        self._cooldown[cd_key] = (epoch, 1)
+        return False, 1
+
+    def _check_p0_rules(
+        self,
+        *,
+        message: str,
+        node_id: str,
+        service: str,
+        epoch: float,
+    ) -> tuple[str | None, str | None, str | None, str | None, bool]:
+        """Return (severity, category, trigger_tag, cooldown_tag, handled).
+
+        - handled=True with severity=None suppresses noisy sub-threshold ML alerting.
+        - handled=True with severity!=None emits a deterministic rule alert.
+        - handled=False falls through to v5.1 ML scoring.
+        """
+        if _OOM_RULE_RE.search(message):
+            return "Critical", "resource_exhaustion", "rule_oom", "rule_oom", True
+
+        if _SSH_FAIL_RULE_RE.search(message):
+            ip_match = _SRC_IP_RE.search(message)
+            src_ip = ip_match.group(1) if ip_match else "unknown_ip"
+            count = self._record_hit(self._ssh_hits, (node_id, src_ip), epoch, self.ssh_window_sec)
+            if count < self.ssh_high_count:
+                return None, None, None, None, True
+            sev = "Critical" if count >= self.ssh_critical_count else "High"
+            return sev, "security_auth", "rule_ssh_bruteforce", f"rule_ssh:{src_ip}", True
+
+        http_5xx_match = _HTTP_5XX_RE.search(message)
+        if http_5xx_match:
+            code = http_5xx_match.group(1)
+            count = self._record_hit(self._http_5xx_hits, (node_id, service), epoch, self.http_5xx_window_sec)
+            if count < self.http_5xx_high_count:
+                return None, None, None, None, False
+            sev = "Critical" if count >= self.http_5xx_critical_count else "High"
+            return sev, "service_crash", f"rule_http_{code}_burst", f"rule_http_{code}", True
+
+        return None, None, None, None, False
+
     @torch.no_grad()
     def score_event(self, event: dict[str, Any]) -> dict[str, Any]:
         ts_str = str(event.get("timestamp") or datetime.now(timezone.utc).isoformat())
@@ -247,6 +339,7 @@ class LogSentinelV51Engine:
         t_hash = template_hash(masked)
         emb = self._encode(masked)
 
+        # Always keep sequence buffer warm for temporal context
         session_key = f"{domain}:{service}" if domain == "openstack" else f"{domain}:{node_id}:{service}"
         prev_ts = self._last_ts.get(session_key)
         delta_t_sec = max(0.0, epoch - prev_ts) if prev_ts is not None else 0.0
@@ -273,8 +366,71 @@ class LogSentinelV51Engine:
         c_gru = _cdf_pct(cal.get("gru_err_ref", []), gru_err, self.gru_err_floor)
         tpl_dist_proxy = float(np.clip(1.0 - float(np.dot(emb, self.hdfs_centroid)), 0.0, 2.0)) if domain == "hdfs_v1" else gru_err
         c_tpl = _cdf_pct(cal.get("tpl_dist_ref", []), tpl_dist_proxy, 0.05)
-
         comb_pct = max(c_gru, c_tpl)
+
+        # P0 Stage 1 deterministic rule pre-checks
+        rule_sev, rule_cat, rule_tag, rule_cd_tag, handled = self._check_p0_rules(
+            message=message,
+            node_id=node_id,
+            service=service,
+            epoch=epoch,
+        )
+        if handled:
+            if rule_sev is None:
+                return {
+                    "timestamp": ts_str,
+                    "node_id": node_id,
+                    "service": service,
+                    "trace_id": event.get("trace_id"),
+                    "domain": domain,
+                    "event_template": masked,
+                    "raw_message": message,
+                    "level": level,
+                    "is_anomaly": False,
+                    "suppressed_by_cooldown": False,
+                    "occurrence_count": 1,
+                    "severity": "Normal",
+                    "category": "novel_unknown",
+                    "category_source": "rule_suppressed",
+                    "category_confidence": 0.0,
+                    "delta_t_sec": round(delta_t_sec, 4),
+                    "branch_scores": {
+                        "gru_err": round(gru_err, 6),
+                        "gru_pct": round(c_gru, 4),
+                        "tpl_dist_proxy": round(tpl_dist_proxy, 6),
+                        "tpl_pct": round(c_tpl, 4),
+                        "combined_pct": round(comb_pct, 4),
+                    },
+                    "triggered_by": [],
+                }
+            suppressed, occurrence_count = self._apply_cooldown((node_id, service, rule_cd_tag or t_hash), epoch)
+            return {
+                "timestamp": ts_str,
+                "node_id": node_id,
+                "service": service,
+                "trace_id": event.get("trace_id"),
+                "domain": domain,
+                "event_template": masked,
+                "raw_message": message,
+                "level": level,
+                "is_anomaly": True,
+                "suppressed_by_cooldown": suppressed,
+                "occurrence_count": occurrence_count,
+                "severity": rule_sev,
+                "category": rule_cat or "novel_unknown",
+                "category_source": "stage1_rule",
+                "category_confidence": 0.99,
+                "delta_t_sec": round(delta_t_sec, 4),
+                "branch_scores": {
+                    "gru_err": round(gru_err, 6),
+                    "gru_pct": round(c_gru, 4),
+                    "tpl_dist_proxy": round(tpl_dist_proxy, 6),
+                    "tpl_pct": round(c_tpl, 4),
+                    "combined_pct": 1.0,
+                },
+                "triggered_by": [rule_tag] if rule_tag else ["stage1_rule"],
+            }
+
         n_fired = int(c_gru >= 0.99) + int(c_tpl >= 0.99)
         triggered_by: list[str] = []
         if c_gru >= 0.99:
@@ -293,18 +449,15 @@ class LogSentinelV51Engine:
         if comb_pct >= 0.9999 and n_fired >= 2 and tpl_dist_proxy >= self.tpl_dist_high_floor:
             severity = "Critical"
 
+        # Routine HTTP 200 lines must never page as High/Critical
+        if _HTTP_200_RE.search(message) and severity in ("Medium", "High", "Critical"):
+            severity = "Low"
+
         is_anomaly = severity != "Normal"
         suppressed = False
         occurrence_count = 1
         if is_anomaly:
-            cd_key = (node_id, service, t_hash)
-            last_alert = self._cooldown.get(cd_key)
-            if last_alert is not None and (epoch - last_alert[0]) < self.cooldown_sec:
-                occurrence_count = last_alert[1] + 1
-                self._cooldown[cd_key] = (last_alert[0], occurrence_count)
-                suppressed = True
-            else:
-                self._cooldown[cd_key] = (epoch, 1)
+            suppressed, occurrence_count = self._apply_cooldown((node_id, service, t_hash), epoch)
 
         cat_info = self.categorize(masked, emb) if is_anomaly else {"category": "novel_unknown", "source": "none", "confidence": 0.0}
         return {

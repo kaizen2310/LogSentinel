@@ -3,18 +3,9 @@ import { INITIAL_MOCK_ALERTS, buildMockAuditResult } from "./mockData";
 
 export const API_URL = (process.env.NEXT_PUBLIC_API_URL || "").replace(/\/$/, "");
 export const ML_API_URL = (process.env.NEXT_PUBLIC_ML_API_URL || "").replace(/\/$/, "");
-export const API_KEY = process.env.NEXT_PUBLIC_API_KEY || "";
 export const USE_MOCKS = process.env.NEXT_PUBLIC_USE_MOCKS === "true";
 
 let mockAlertsStore = INITIAL_MOCK_ALERTS.map((a) => ({ ...a }));
-
-function buildHeaders(extra = {}) {
-  const headers = { ...extra };
-  if (API_KEY) {
-    headers["X-API-Key"] = API_KEY;
-  }
-  return headers;
-}
 
 export function getAlertId(alert) {
   return alert.id || alert._id || `${alert.timestamp}-${alert.node_id}-${alert.service}`;
@@ -49,7 +40,6 @@ export async function fetchAlerts(filters = {}) {
 
   const query = params.toString();
   const res = await fetch(`${API_URL}/api/logs${query ? `?${query}` : ""}`, {
-    headers: buildHeaders(),
     cache: "no-store",
   });
 
@@ -67,7 +57,10 @@ export async function submitFeedback(id, payload) {
       getAlertId(item) === id
         ? {
             ...item,
-            analyst_verdict: payload.analyst_verdict ?? item.analyst_verdict,
+            analyst_verdict:
+              payload.analyst_verdict !== undefined
+                ? payload.analyst_verdict
+                : item.analyst_verdict,
             corrected_category:
               payload.corrected_category !== undefined
                 ? payload.corrected_category
@@ -78,18 +71,15 @@ export async function submitFeedback(id, payload) {
     return mockAlertsStore.find((item) => getAlertId(item) === id) || null;
   }
 
-  if (!API_URL) {
-    throw new Error("NEXT_PUBLIC_API_URL is not configured.");
-  }
-
-  const res = await fetch(`${API_URL}/api/logs/${encodeURIComponent(id)}/feedback`, {
+  const res = await fetch(`/api/logs/${encodeURIComponent(id)}/feedback`, {
     method: "PATCH",
-    headers: buildHeaders({ "Content-Type": "application/json" }),
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
 
   if (!res.ok) {
-    throw new Error(`Failed to submit feedback (${res.status})`);
+    const detail = await res.text().catch(() => "");
+    throw new Error(detail || `Failed to submit feedback (${res.status})`);
   }
 
   return res.json();
@@ -120,16 +110,11 @@ export async function auditLogFile(file) {
     return buildMockAuditResult(file.name);
   }
 
-  if (!ML_API_URL) {
-    throw new Error("NEXT_PUBLIC_ML_API_URL is not configured.");
-  }
-
   const formData = new FormData();
   formData.append("file", file);
 
-  const res = await fetch(`${ML_API_URL}/api/audit`, {
+  const res = await fetch("/api/audit", {
     method: "POST",
-    headers: buildHeaders(),
     body: formData,
   });
 
