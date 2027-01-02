@@ -1,9 +1,11 @@
-"""Redis Streams consumer for LogSentinel v2.
+"""Redis Streams consumer for LogSentinel v2 / v5.1.
 
 Reads event batches from ``REDIS_STREAM_KEY`` using Redis consumer groups
-(``XREADGROUP`` + ``XACK``), sends them to ``${ML_SERVICE_URL}/predict``, and
-forwards ONLY returned alerts (never raw normal logs) to
-``${BACKEND_URL}/api/logs`` with exponential retry.
+(``XREADGROUP`` + ``XACK``), sends them to ``${ML_SERVICE_URL}/predict`` (and
+optionally routes HDFS ``blk_*`` events to ``/predict/hdfs-block``), forwards
+ONLY returned alerts to ``${BACKEND_URL}/api/logs`` with exponential retry,
+writes malformed/poison records to a dead-letter stream (``:dlq``), and logs
+tail batches whenever the stream goes idle.
 """
 
 from __future__ import annotations
@@ -11,10 +13,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import signal
 import sys
 import time
+from collections import defaultdict
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -24,6 +29,7 @@ from dotenv import load_dotenv
 
 MAX_BACKEND_ALERT_BATCH = 200
 _RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+_HDFS_BLOCK_RE = re.compile(r"\b(blk_-?\d+)\b")
 
 
 def load_env() -> None:
@@ -50,6 +56,12 @@ class ConsumerConfig:
     base_backoff_sec: float = 0.5
     reconnect_backoff_sec: float = 1.0
     http_timeout_sec: float = 30.0
+    dlq_stream_key: str | None = None
+    enable_hdfs_blocks: bool = False
+
+    @property
+    def resolved_dlq_key(self) -> str:
+        return self.dlq_stream_key or f"{self.stream_key}:dlq"
 
     @classmethod
     def from_env(
@@ -61,12 +73,15 @@ class ConsumerConfig:
         block_ms: int = 2000,
         report_every: int = 10,
         max_retries: int = 4,
+        enable_hdfs_blocks: bool | None = None,
     ) -> ConsumerConfig:
         redis_url = os.getenv("REDIS_URL", "")
         stream_key = os.getenv("REDIS_STREAM_KEY", "logsentinel:events")
         ml_service_url = os.getenv("ML_SERVICE_URL", "").rstrip("/")
         backend_url = os.getenv("BACKEND_URL", "").rstrip("/")
         api_key = os.getenv("API_KEY", "")
+        dlq_key = os.getenv("REDIS_DLQ_KEY") or None
+        hdfs_env = os.getenv("ENABLE_HDFS_BLOCK_ROUTING", "0").lower() in {"1", "true", "yes"}
 
         missing = [
             name
@@ -94,6 +109,8 @@ class ConsumerConfig:
             block_ms=block_ms,
             report_every=report_every,
             max_retries=max_retries,
+            dlq_stream_key=dlq_key,
+            enable_hdfs_blocks=hdfs_env if enable_hdfs_blocks is None else enable_hdfs_blocks,
         )
 
 
@@ -128,6 +145,27 @@ def decode_stream_entry(fields: dict[Any, Any]) -> dict[str, Any] | None:
         val = v.decode("utf-8", errors="replace") if isinstance(v, bytes) else v
         decoded[key] = val
     return decoded if decoded else None
+
+
+def _send_to_dlq(redis_client: Any, config: ConsumerConfig, msg_id: str, reason: str, raw: Any) -> None:
+    """Best-effort write of malformed/poison entries to the dead-letter stream."""
+    xadd = getattr(redis_client, "xadd", None)
+    if xadd is None:
+        return
+    try:
+        xadd(
+            config.resolved_dlq_key,
+            {
+                "original_id": str(msg_id),
+                "reason": reason[:200],
+                "payload": json.dumps(raw, default=str)[:4000],
+                "failed_at": datetime.now(timezone.utc).isoformat(),
+            },
+            maxlen=5000,
+            approximate=True,
+        )
+    except Exception:
+        pass
 
 
 def post_json_with_retry(
@@ -204,6 +242,45 @@ def forward_alerts(
     return forwarded
 
 
+def _extract_hdfs_block_id(event: dict[str, Any]) -> str | None:
+    ds = str(event.get("source_dataset") or "").lower()
+    svc = str(event.get("service") or "").lower()
+    if "hdfs" not in ds and "hdfs" not in svc:
+        return None
+    msg = str(event.get("message") or "")
+    match = _HDFS_BLOCK_RE.search(msg)
+    return match.group(1) if match else None
+
+
+def _hdfs_result_to_alert(block_id: str, block_events: list[dict[str, Any]], result: dict[str, Any]) -> dict[str, Any]:
+    last = block_events[-1]
+    score = float(result.get("score", 0.0))
+    threshold = float(result.get("threshold", 0.54))
+    severity = "High" if score >= threshold * 1.15 else "Medium"
+    return {
+        "timestamp": str(last.get("timestamp") or datetime.now(timezone.utc).isoformat()),
+        "node_id": str(last.get("node_id") or "hdfs-cluster"),
+        "service": str(last.get("service") or "hdfs-datanode"),
+        "trace_id": block_id,
+        "event_template": f"HDFS block anomaly {block_id} ({len(block_events)} events)",
+        "raw_message": str(last.get("message") or f"HDFS block {block_id} flagged"),
+        "severity": severity,
+        "category": "storage_io",
+        "category_confidence": 0.85,
+        "point_error": max(0.0, score),
+        "seq_error": 0.0,
+        "anomaly_score": max(0.0, score),
+        "delta_t_sec": 0.0,
+        "xai": {
+            "method": "heuristic",
+            "top_tokens": [{"token": block_id, "weight": 1.0}],
+            "recommendation": f"Inspect HDFS block {block_id} replication health and datanode logs [v5.1 Path A iforest score={score:.4f} >= {threshold:.4f}].",
+        },
+        "analyst_verdict": None,
+        "corrected_category": None,
+    }
+
+
 def process_batch(
     redis_client: Any,
     http_client: Any,
@@ -212,17 +289,25 @@ def process_batch(
     *,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[int, int]:
-    """Process one Redis Stream batch: predict, forward alerts only, then XACK."""
+    """Process one Redis Stream batch: predict, optional HDFS block route, forward alerts, XACK."""
     message_ids: list[str] = []
     events: list[dict[str, Any]] = []
+    hdfs_blocks: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
     for msg_id, fields in entries:
         message_ids.append(msg_id)
         decoded = decode_stream_entry(fields)
-        if decoded is not None:
-            events.append(decoded)
+        if decoded is None:
+            _send_to_dlq(redis_client, config, msg_id, "malformed_entry", fields)
+            continue
+        if config.enable_hdfs_blocks:
+            blk_id = _extract_hdfs_block_id(decoded)
+            if blk_id is not None:
+                hdfs_blocks[blk_id].append(decoded)
+                continue
+        events.append(decoded)
 
-    alerts_forwarded = 0
+    alerts: list[dict[str, Any]] = []
     if events:
         predict_url = f"{config.ml_service_url}/predict"
         result = post_json_with_retry(
@@ -235,14 +320,35 @@ def process_batch(
             timeout_sec=config.http_timeout_sec,
             sleep_fn=sleep_fn,
         )
-        alerts = result.get("alerts") if isinstance(result, dict) else []
-        if isinstance(alerts, list) and alerts:
-            alerts_forwarded = forward_alerts(http_client, config, alerts, sleep_fn=sleep_fn)
+        batch_alerts = result.get("alerts") if isinstance(result, dict) else []
+        if isinstance(batch_alerts, list):
+            alerts.extend(batch_alerts)
+
+    if config.enable_hdfs_blocks and hdfs_blocks:
+        block_url = f"{config.ml_service_url}/predict/hdfs-block"
+        for blk_id, blk_events in hdfs_blocks.items():
+            blk_res = post_json_with_retry(
+                http_client,
+                block_url,
+                blk_events,
+                api_key=config.api_key,
+                max_retries=config.max_retries,
+                base_backoff_sec=config.base_backoff_sec,
+                timeout_sec=config.http_timeout_sec,
+                sleep_fn=sleep_fn,
+            )
+            if isinstance(blk_res, dict) and blk_res.get("is_anomaly"):
+                alerts.append(_hdfs_result_to_alert(blk_id, blk_events, blk_res))
+
+    alerts_forwarded = 0
+    if alerts:
+        alerts_forwarded = forward_alerts(http_client, config, alerts, sleep_fn=sleep_fn)
 
     if message_ids:
         redis_client.xack(config.stream_key, config.group_name, *message_ids)
 
-    return len(events), alerts_forwarded
+    total_processed = len(events) + sum(len(v) for v in hdfs_blocks.values())
+    return total_processed, alerts_forwarded
 
 
 def run_consumer(
@@ -255,7 +361,7 @@ def run_consumer(
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> dict[str, int]:
-    """Main consumer loop with automatic Redis reconnect and periodic counters."""
+    """Main consumer loop with automatic Redis reconnect, DLQ, and idle tail reporting."""
     make_redis = redis_factory or (lambda: redis.from_url(config.redis_url, decode_responses=True))
     owns_http = http_client is None
     client_http = http_client if http_client is not None else httpx.Client()
@@ -263,9 +369,21 @@ def run_consumer(
 
     redis_client: Any = None
     batches = 0
+    last_reported_batches = 0
     total_events = 0
     total_alerts = 0
     start_time = monotonic_fn()
+
+    def _print_stats(label: str = "") -> None:
+        nonlocal last_reported_batches
+        elapsed = max(monotonic_fn() - start_time, 1e-6)
+        eps = total_events / elapsed
+        prefix = f"[consumer]{label}"
+        print(
+            f"{prefix} batches={batches} events={total_events} "
+            f"alerts={total_alerts} throughput={eps:.1f} ev/s"
+        )
+        last_reported_batches = batches
 
     try:
         while not state["stop"]:
@@ -297,6 +415,8 @@ def run_consumer(
                 continue
 
             if not response:
+                if batches > last_reported_batches:
+                    _print_stats(" (idle)")
                 continue
 
             for _stream_name, entries in response:
@@ -314,12 +434,7 @@ def run_consumer(
                 total_alerts += alerts
 
                 if config.report_every > 0 and batches % config.report_every == 0:
-                    elapsed = max(monotonic_fn() - start_time, 1e-6)
-                    eps = total_events / elapsed
-                    print(
-                        f"[consumer] batches={batches} events={total_events} "
-                        f"alerts={total_alerts} throughput={eps:.1f} ev/s"
-                    )
+                    _print_stats()
 
                 if max_batches is not None and batches >= max_batches:
                     break
@@ -354,6 +469,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Stop after processing N non-empty batches (default: run forever)",
     )
+    parser.add_argument(
+        "--enable-hdfs-blocks",
+        action="store_true",
+        help="Route HDFS blk_* events to POST /predict/hdfs-block (v5.1 Path A)",
+    )
     return parser
 
 
@@ -366,6 +486,7 @@ def main(argv: list[str] | None = None) -> int:
         batch_size=args.batch_size,
         block_ms=args.block_ms,
         report_every=args.report_every,
+        enable_hdfs_blocks=True if args.enable_hdfs_blocks else None,
     )
 
     stop_state = {"stop": False}
@@ -378,7 +499,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"[consumer] Starting group='{config.group_name}' consumer='{config.consumer_name}' "
-        f"stream='{config.stream_key}' batch_size={config.batch_size}"
+        f"stream='{config.stream_key}' dlq='{config.resolved_dlq_key}' "
+        f"batch_size={config.batch_size} hdfs_blocks={config.enable_hdfs_blocks}"
     )
     stats = run_consumer(config, max_batches=args.max_batches, stop_event=stop_state)
     print(

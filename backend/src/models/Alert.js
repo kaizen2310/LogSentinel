@@ -69,6 +69,20 @@ const alertSchema = new mongoose.Schema(
   }
 );
 
+// Optional MongoDB TTL index for Low/Medium alerts (keeps High/Critical forever).
+// Enable in production by setting ALERT_TTL_DAYS=30 (or 90) in .env.
+const alertTtlDays = Number(process.env.ALERT_TTL_DAYS || 0);
+if (Number.isFinite(alertTtlDays) && alertTtlDays > 0) {
+  alertSchema.index(
+    { timestamp: 1 },
+    {
+      name: 'low_medium_ttl',
+      expireAfterSeconds: Math.floor(alertTtlDays * 86400),
+      partialFilterExpression: { severity: { $in: ['Low', 'Medium'] } },
+    }
+  );
+}
+
 const Alert = mongoose.models.Alert || mongoose.model('Alert', alertSchema);
 
 module.exports = {

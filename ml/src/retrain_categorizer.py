@@ -1,15 +1,16 @@
-"""CLI script to fine-tune the Stage 2 FaultCategorizer from analyst feedback.
+"""CLI script to fine-tune the legacy v4 Stage 2 FaultCategorizer MLP from analyst feedback.
 
-Fetches alerts with ``analyst_verdict != null`` from ``${BACKEND_URL}/api/logs``
-using ``X-API-Key``, weights ``false_positive`` and ``corrected_category``
-corrections higher, fine-tunes the lightweight PyTorch MLP on CPU, and saves
-updated ``categorizer.pt`` + ``categorizer_config.json``.
+NOTE: This updates ``categorizer.pt`` (legacy v4 PyTorch MLP), NOT v5.1's
+``stage2_logreg.joblib``. Includes verdict-filtered fetching (bypasses the
+50-newest default cap), automatic ``.bak`` backup, and a single-class
+collapse guard.
 """
 
 from __future__ import annotations
 
 import argparse
 import os
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -28,37 +29,57 @@ from src.categorizer import (
 from src.encoder import TemplateEncoder
 from src.parser import hash_template
 
-load_dotenv()
+# Load root .env first (shared monorepo config), then optional ml/.env
+_ML_ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(_ML_ROOT.parent / ".env", override=False)
+load_dotenv(_ML_ROOT / ".env", override=False)
 
 
 def fetch_labeled_alerts(
     backend_url: str,
     api_key: str,
     timeout_sec: float = 15.0,
+    limit_per_verdict: int = 200,
 ) -> list[dict[str, Any]]:
-    """Fetch analyst-labeled alerts from ``${BACKEND_URL}/api/logs``."""
+    """Fetch analyst-labeled alerts directly via ``verdict`` queries."""
     url = f"{backend_url.rstrip('/')}/api/logs"
     headers = {"X-API-Key": api_key}
-    response = requests.get(url, headers=headers, timeout=timeout_sec)
-    response.raise_for_status()
-    payload = response.json()
+    records: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
 
-    if isinstance(payload, list):
-        records = payload
-    elif isinstance(payload, dict):
-        for key in ("alerts", "logs", "data", "items"):
-            candidate = payload.get(key)
-            if isinstance(candidate, list):
-                records = candidate
-                break
+    for verdict in ("confirmed", "false_positive"):
+        response = requests.get(
+            url,
+            headers=headers,
+            params={"verdict": verdict, "limit": limit_per_verdict},
+            timeout=timeout_sec,
+        )
+        response.raise_for_status()
+        payload = response.json()
+
+        if isinstance(payload, list):
+            batch = payload
+        elif isinstance(payload, dict):
+            batch = []
+            for key in ("alerts", "logs", "data", "items"):
+                candidate = payload.get(key)
+                if isinstance(candidate, list):
+                    batch = candidate
+                    break
         else:
-            records = []
-    else:
-        records = []
+            batch = []
 
-    return [
-        rec for rec in records if isinstance(rec, dict) and rec.get("analyst_verdict") is not None
-    ]
+        for rec in batch:
+            if not isinstance(rec, dict) or rec.get("analyst_verdict") is None:
+                continue
+            rec_id = str(rec.get("_id") or rec.get("id") or "")
+            if rec_id and rec_id in seen_ids:
+                continue
+            if rec_id:
+                seen_ids.add(rec_id)
+            records.append(rec)
+
+    return records
 
 
 def prepare_training_samples(
@@ -142,7 +163,7 @@ def fine_tune_categorizer(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Fine-tune LogSentinel Stage 2 FaultCategorizer from analyst feedback."
+        description="Fine-tune legacy v4 Stage 2 FaultCategorizer MLP from analyst feedback."
     )
     parser.add_argument(
         "--backend-url",
@@ -167,11 +188,32 @@ def main() -> int:
     parser.add_argument("--epochs", type=int, default=12)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument(
+        "--min-classes",
+        type=int,
+        default=2,
+        help="Minimum distinct target classes required before overwriting weights.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Override the minimum-class safety guard.",
+    )
+    parser.add_argument(
+        "--no-backup",
+        action="store_true",
+        help="Skip creating .bak backup files before saving.",
+    )
+    parser.add_argument(
         "--use-fallback-encoder",
         action="store_true",
         help="Use deterministic hash fallback encoder instead of downloading MiniLM.",
     )
     args = parser.parse_args()
+
+    print(
+        "[warn] retrain_categorizer.py updates legacy v4 categorizer.pt (PyTorch MLP), "
+        "not v5.1 stage2_logreg.joblib."
+    )
 
     if not args.api_key:
         raise SystemExit("API_KEY must be set via environment or --api-key.")
@@ -202,6 +244,20 @@ def main() -> int:
         encoder=encoder,
         categories=model.config.categories,
     )
+
+    unique_classes = sorted({model.config.categories[i] for i in labels.tolist()})
+    if len(unique_classes) < args.min_classes and not args.force:
+        raise SystemExit(
+            f"Safety guard aborted retrain: found only {len(unique_classes)} target class(es) "
+            f"({unique_classes}); need at least {args.min_classes} (use --force to override)."
+        )
+
+    if not args.no_backup:
+        if weights_path.is_file():
+            shutil.copy2(weights_path, weights_path.with_suffix(weights_path.suffix + ".bak"))
+        if config_path.is_file():
+            shutil.copy2(config_path, config_path.with_suffix(config_path.suffix + ".bak"))
+
     loss_history = fine_tune_categorizer(
         model=model,
         features=features,
@@ -212,7 +268,7 @@ def main() -> int:
     )
     model.save(weights_path, config_path)
     print(
-        f"Retrained categorizer on {len(labels)} labeled alert(s). "
+        f"Retrained categorizer on {len(labels)} labeled alert(s) across classes={unique_classes}. "
         f"Loss: {loss_history[0]:.4f} -> {loss_history[-1]:.4f}. "
         f"Saved {weights_path} and {config_path}."
     )
