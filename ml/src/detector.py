@@ -84,6 +84,8 @@ class DetectorConfig(BaseModel):
             return self.dataset_thresholds[dataset]
         # Prefix-based fallback for Loghub services when dataset isn't passed explicitly
         if service:
+            if service.startswith("bgl.") and "bgl" in self.dataset_thresholds:
+                return self.dataset_thresholds["bgl"]
             if service.startswith("dfs.") and "hdfs_v1" in self.dataset_thresholds:
                 return self.dataset_thresholds["hdfs_v1"]
             if service.startswith(("nova.", "keystone", "oslo_", "neutron.", "cinder.")) and "openstack" in self.dataset_thresholds:

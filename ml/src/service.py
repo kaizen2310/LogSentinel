@@ -318,7 +318,7 @@ class InferenceEngine:
                 feature_vector=step_vec,
             )
 
-            score_out = self.detector.score(window_tensor, service=event.service)
+            score_out = self.detector.score(window_tensor, service=event.service, dataset=event.source_dataset)
             point_error = float(score_out["point_error"][0])
             seq_error = float(score_out["seq_error"][0])
             anomaly_score = float(score_out["anomaly_score"][0])

@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 
 from src.categorizer import CANONICAL_CATEGORIES, CategorizerConfig, FaultCategorizer
 from src.detector import DetectorConfig, HybridAttentionLSTMAutoencoder
-from src.encoder import TemplateEncoder
+from src.encoder import DEFAULT_MAX_DELTA_T_SEC, TemplateEncoder, normalize_delta_t
 from src.parser import LogTemplateParser
 from src.retrain_categorizer import fine_tune_categorizer, prepare_training_samples
 from src.service import InferenceEngine, ServiceSettings, create_app
@@ -130,7 +130,10 @@ def test_encoder_caches_repeated_templates_and_appends_features() -> None:
     assert np.allclose(emb1, emb2)
     assert step1.shape == (10,)
     assert step2.shape == (10,)
-    assert step1[8] == pytest.approx(np.log1p(2.0), abs=1e-5)
+    assert step1[8] == pytest.approx(normalize_delta_t(2.0, DEFAULT_MAX_DELTA_T_SEC), abs=1e-5)
+    raw_encoder = TemplateEncoder(embedding_dim=8, cache_size=4, embed_fn=fake_embed, scale_delta_t=False)
+    _, raw_step = raw_encoder.encode_step("hash-a", "disk full on <NUM>", "CRITICAL", 2.0)
+    assert raw_step[8] == pytest.approx(np.log1p(2.0), abs=1e-5)
     assert step1[9] == pytest.approx(1.0, abs=1e-5)
     assert step2[8] == pytest.approx(0.0, abs=1e-5)
     assert step2[9] == pytest.approx(0.2, abs=1e-5)

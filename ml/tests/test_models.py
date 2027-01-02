@@ -97,7 +97,12 @@ def test_detector_config_validation() -> None:
     with pytest.raises(ValueError, match="divisible by num_heads"):
         DetectorConfig(lstm_hidden_dim=15, num_heads=4)
     with pytest.raises(ValueError, match="positive"):
-        DetectorConfig(point_weight=0.0, seq_weight=0.0, fused_weight=0.0)
+        DetectorConfig(
+            point_weight=0.0,
+            seq_weight=0.0,
+            fused_weight=0.0,
+            next_event_weight=0.0,
+        )
 
 
 def test_detector_save_load_round_trip_weights_only(tmp_path: Path) -> None:
